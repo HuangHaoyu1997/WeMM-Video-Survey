@@ -60,7 +60,7 @@ DOC_META = {
     "subtitle": "按模型结构与实测拆解：视频采样与分辨率、音频链路、混合注意力、显存算力与部署实测",
     "meta_lines": [
         "参考依据：arXiv:2611.26409（WeMM-Video 技术报告）、官方开源代码 Tencent/WeMM-Video 及 Colab T4 实测",
-        "当前范围：架构概览、视频抽帧与 total_pixels 机制、音频全链路与参数拆解、混合注意力与显存/3090 估算、4B 实测与避坑",
+        "当前范围：架构概览、视频抽帧与 total_pixels 机制、音频全链路与参数拆解、音视频交错编排与 3D M-RoPE、混合注意力与显存/3090 估算、4B 实测与避坑",
     ],
     "header_text": "WeMM-Video 技术解析笔记",
     "footer_left": "WeMM-Video Technical Notes",
@@ -459,14 +459,68 @@ CHAPTERS: list[dict[str, Any]] = [
         "blocks": [
             {
                 "type": "subsection",
-                "title": "6.1 音视频交错编排与真实输入 Token 分布",
+                "title": "6.1 音视频交错编排、完整 Prompt 组装与实测 Token 分布",
             },
             {
                 "type": "paragraph",
                 "text": (
-                    "在 <code>video_audio</code> 模式下，<code>wemm_media.py</code> 的 <code>video_ids()</code> 会把每个时间片（2 帧）的视觉 token "
-                    "与对应时间段内的音频 token 按时间顺序交错拼接：<code>&lt;t seconds&gt;&lt;|vision_start|&gt;&lt;|video_pad|&gt;*N &lt;|audio_pad|&gt;*M &lt;|vision_end|&gt;</code>。"
+                    "在 <code>video_audio</code> 模式下，<code>wemm_processor.py</code> 中的 <code>build_video_audio_input_ids()</code> "
+                    "以 <code>grid_t = num_frames / 2</code> 个视觉时间片为时间骨架，将独立编码得到的视觉与音频 token 切分后按时间顺序交错拼接："
+                    "<code>&lt;t seconds&gt;&lt;|vision_start|&gt;&lt;|video_pad|&gt;*N &lt;|audio_pad|&gt;*M_t &lt;|vision_end|&gt;</code>。"
+                    "其核心编排与注入机制分为四步："
+                ),
+            },
+            {
+                "type": "bullets",
+                "items": [
+                    (
+                        "<b>按视觉时间片切分音频（<code>_split_audio_length_for_video</code>）：</b>"
+                        "先计算每个视觉时间片覆盖的物理时长 <code>second_per_grid_t = temporal_patch_size / video_fps</code>，"
+                        "再除以单个音频 token 时长（<code>second_per_window = 0.1s</code>）得到每片期望分得的音频 token 数 "
+                        "<code>audio_tokens_per_grid_t = second_per_grid_t / second_per_window</code>。"
+                        "随后通过 <code>split_into_groups()</code> 按累积边界 <code>floor(1..grid_t-1 × audio_tokens_per_grid_t)</code> "
+                        "将总长为 <code>S × 300</code> 的音频序列切成 <code>grid_t</code> 份，第 <code>t</code> 片分得 <code>M_t</code> 个 <code>&lt;|audio_pad|&gt;</code>；"
+                        "最后一段 30 秒补零多出的音频 token 全部归入最后一个时间片。"
+                    ),
+                    (
+                        "<b>显式文本时间戳计算：</b>对第 <code>t</code> 个时间片包含的 2 帧（原始帧索引 <code>left</code> 与 <code>right</code>），"
+                        "取其中点物理时间 <code>frame_center_time = start_seconds + (left + right) / (2.0 × origin_video_fps)</code>，"
+                        "格式化为纯文本 <code>&lt;{:.1f} seconds&gt;</code>（如 <code>&lt;0.5 seconds&gt;</code>），直接由文本 tokenizer 编为普通 token ID。"
+                    ),
+                    (
+                        "<b>边界标签嵌套规则：</b>在 <code>video_audio</code> 模式下，音频占位符 <code>&lt;|audio_pad|&gt;</code>（id <code>248076</code>）"
+                        "直接嵌套在 <code>&lt;|vision_start|&gt;</code> 与 <code>&lt;|vision_end|&gt;</code> 内部、紧跟同时间片的 <code>&lt;|video_pad|&gt;</code> 之后，"
+                        "<b>不使用</b> <code>&lt;|audio_start|&gt;</code> / <code>&lt;|audio_end|&gt;</code>（该对标签仅用于纯音频模式 <code>build_audio_input_ids()</code>）。"
+                    ),
+                    (
+                        "<b>占位符替换（Masked Scatter）：</b>进入 LLM 第一层前，文本、时间戳与特殊标签走词表 <code>embed_tokens</code>；"
+                        "随后依据占位符掩码，将所有 <code>&lt;|video_pad|&gt;</code> 原地替换为视觉编码器输出的 <code>[grid_t × N, D_llm]</code>，"
+                        "将所有 <code>&lt;|audio_pad|&gt;</code> 原地替换为音频分支输出的 <code>[S × 300, D_llm]</code>，拼接成统一一维向量序列送入主干完成跨模态融合。"
+                    ),
+                ],
+            },
+            {
+                "type": "code",
+                "title": "展开 &lt;__media__&gt; 后送入 LLM 的完整一维 Prompt 骨架（Thinking 模式）",
+                "text": (
+                    "<|im_start|>system\n"
+                    "你是一个专业的视频内容理解专家。<|im_end|>\n"
+                    "<|im_start|>user\n"
+                    "<0.5 seconds><|vision_start|>[<|video_pad|> × N][<|audio_pad|> × M_0]<|vision_end|>\n"
+                    "<27.4 seconds><|vision_start|>[<|video_pad|> × N][<|audio_pad|> × M_1]<|vision_end|>\n"
+                    "...\n"
+                    "<417.3 seconds><|vision_start|>[<|video_pad|> × N][<|audio_pad|> × M_{T-1} (含尾部padding)]<|vision_end|>\n"
+                    "请用中文提炼这段视频的核心内容摘要...<|im_end|>\n"
+                    "<|im_start|>assistant\n"
+                    "<think>"
+                ),
+            },
+            {
+                "type": "paragraph",
+                "text": (
                     "以一段 <b>7 分 11 秒（430.81 秒）</b> 的 1080p 测试视频在 <code>max_frames=32</code>、<code>total_pixels=262,144</code> 下的实测输入（共 <b>4,932 tokens</b>）为例："
+                    "视频被均匀切分为 <code>grid_t = 16</code> 个时间片（每片跨度约 26.9 秒，每片含 15 个视觉 token），"
+                    "4,500 个音频 token 中前 15 个时间片每片约分到 <b>~269</b> 个，第 16 个时间片承接剩余实录音频与约 192 个尾部补零 token："
                 ),
             },
             {
@@ -482,7 +536,36 @@ CHAPTERS: list[dict[str, Any]] = [
             },
             {
                 "type": "subsection",
-                "title": "6.2 Qwen3.5 混合线性注意力与显存随视频时长的关系",
+                "title": "6.2 3D M-RoPE 位置编码分配与音画同步机制",
+            },
+            {
+                "type": "paragraph",
+                "text": (
+                    "WeMM-Video 复用 Qwen3.5 / Qwen3-VL 的 3D M-RoPE <code>(T, H, W)</code> 位置编码。"
+                    "由于 <code>&lt;|audio_pad|&gt;</code> 被插入在 <code>&lt;|vision_start|&gt;</code> 与 <code>&lt;|vision_end|&gt;</code> 之间，"
+                    "<code>wemm_processor.py</code> 的 <code>get_wemm_mrope_input_positions()</code> 对原版视觉网格扫描逻辑做了精确截断："
+                ),
+            },
+            {
+                "type": "bullets",
+                "items": [
+                    "<b>文本 / 时间戳 / <code>&lt;|vision_start|&gt;</code>：</b>按 1D 序列处理，三轴取相同位置值 <code>(p, p, p)</code> 逐 token 递增。",
+                    "<b>连续 <code>&lt;|video_pad|&gt;</code>：</b>仅扫描至连续 <code>&lt;|video_pad|&gt;</code> 结束为止（不把随后的 <code>&lt;|audio_pad|&gt;</code> 纳入视觉网格），分配 2D 空间网格坐标：<code>T</code> 固定为起始值 <code>p_start</code>，<code>H</code>、<code>W</code> 分别按 <code>[0..grid_h/2 - 1] + p_start</code> 与 <code>[0..grid_w/2 - 1] + p_start</code> 展开。",
+                    "<b>紧随其后的 <code>&lt;|audio_pad|&gt;</code> 与 <code>&lt;|vision_end|&gt;</code>：</b>退化为 1D 序列处理，从前面视觉网格的最大坐标值 <code>max + 1</code> 开始，三轴同步按 1 递增 <code>(p, p, p)</code>。",
+                ],
+            },
+            {
+                "type": "callout",
+                "title": "与 Qwen2.5-Omni（TMRoPE）的关键差异",
+                "text": (
+                    "不同于 Qwen2.5-Omni 在 TMRoPE 中让音视频共享对齐的物理时间轴 <code>T</code> 坐标，"
+                    "WeMM-Video <b>不在 RoPE 层面让音频与视觉在 <code>T</code> 轴重叠</b>，而是通过“时间片交错的局部紧邻排列 + 每片开头的显式文本时间戳 <code>&lt;t seconds&gt;</code>”"
+                    "实现音画时间同步。这种设计改动极小，能够无缝兼容 Qwen3.5 原生视觉位置编码与混合注意力主干。"
+                ),
+            },
+            {
+                "type": "subsection",
+                "title": "6.3 Qwen3.5 混合线性注意力与显存随视频时长的关系",
             },
             {
                 "type": "bullets",
@@ -493,7 +576,7 @@ CHAPTERS: list[dict[str, Any]] = [
             },
             {
                 "type": "subsection",
-                "title": "6.3 硬件显存与推理速度对比（T4 vs L4 vs RTX 3090）",
+                "title": "6.4 硬件显存与推理速度对比（T4 vs L4 vs RTX 3090）",
             },
             {
                 "type": "table",
@@ -577,7 +660,7 @@ CHAPTERS: list[dict[str, Any]] = [
             {
                 "type": "bullets",
                 "items": [
-                    "<b>视觉编码器内部细节与 3D MRoPE：</b>Qwen3.5 / Qwen3.6 Vision Encoder 结构、2D/3D Patch Embedding 与 3D MRoPE 位置编码分配细节。",
+                    "<b>视觉编码器内部细节：</b>Qwen3.5 / Qwen3.6 Vision Encoder 内部结构与 2D/3D Patch Embedding 实现细节。",
                     "<b>训练与后训练配方：</b>1.2T 渐进式预训练三阶段，以及 Multi-Teacher OPD、Anti-Repetition MrDPO 与 Specialist RL。",
                     "<b>多规格横向对比实测：</b>高分辨率视觉参数（如 <code>total_pixels=4M~25M</code>）下的字幕/图表 OCR 效果，以及 <code>WeMM-Video-9B</code> 与 <code>4B</code> 的精度/显存对比。",
                 ],
